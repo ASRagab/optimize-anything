@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -141,6 +142,19 @@ class CodexSdkBackend:
         actual_model = model
         try:
             with self._isolated_client(sdk) as (client, workspace):
+                if model is None:
+                    try:
+                        catalog = client.models()
+                    except Exception:
+                        raise BackendUnavailable(
+                            'Could not retrieve the Codex model catalog; select an explicit Codex model'
+                        ) from None
+                    model = next((item.model for item in catalog.data if item.is_default), None)
+                    if not model:
+                        raise BackendUnavailable(
+                            'Codex catalog has no default model; select an explicit Codex model'
+                        )
+                    actual_model = model
                 isolation = dict(sandbox=sdk.Sandbox.read_only, approval_mode=sdk.ApprovalMode.deny_all)
                 thread = client.thread_start(
                     **isolation, cwd=workspace, ephemeral=True, model=model,
@@ -157,6 +171,15 @@ class CodexSdkBackend:
             busy = getattr(sdk, 'ServerBusyError', ())
             if isinstance(exc, busy):
                 raise RateLimitError('Codex is temporarily rate limited') from None
+            try:
+                details = json.loads(str(exc))
+            except (ValueError, TypeError):
+                details = None
+            if isinstance(details, dict) and isinstance(details.get('error'), dict):
+                if details['error'].get('code') == 'model_not_found':
+                    raise BackendUnavailable(
+                        'Codex model is not available to this account; select an explicit available Codex model'
+                    ) from None
             raise BackendUnavailable('Codex completion failed') from None
         return result, actual_model
 

@@ -60,6 +60,10 @@ class FakeClient:
     def account(self):
         return SimpleNamespace(account=SimpleNamespace(root=SimpleNamespace(type=self.sdk.auth_type)))
 
+    def models(self):
+        self.sdk.model_queries += 1
+        return SimpleNamespace(data=self.sdk.models)
+
     def thread_start(self, **kwargs):
         self.sdk.thread_args.append(kwargs)
         self.sdk.workspaces.append(kwargs["cwd"])
@@ -82,6 +86,8 @@ class FakeSdk:
         self.client_configs = []
         self.closed = 0
         self.handle = None
+        self.model_queries = 0
+        self.models = [SimpleNamespace(model="catalog-default", is_default=True)]
 
     def CodexConfig(self, **kwargs):
         self.client_configs.append(kwargs)
@@ -112,6 +118,32 @@ def test_chatgpt_account_and_ephemeral_private_turn(tmp_path):
     assert not Path(private_home).exists()
     assert all(not Path(workspace).exists() for workspace in sdk.workspaces)
     assert sdk.closed == 1
+
+
+def test_default_model_comes_from_authenticated_catalog(tmp_path):
+    sdk = FakeSdk()
+    sdk.models = [SimpleNamespace(model="other", is_default=False),
+                  SimpleNamespace(model="available-model", is_default=True)]
+    result = adapter(sdk, tmp_path).complete(CompletionRequest(prompt="hello", role="judge"))
+    assert sdk.model_queries == 1
+    assert sdk.thread_args[0]["model"] == "available-model"
+    assert result.actual_model == "available-model"
+    assert result.requested_model is None
+
+
+def test_explicit_model_does_not_query_catalog(tmp_path):
+    sdk = FakeSdk()
+    adapter(sdk, tmp_path).complete(CompletionRequest(prompt="hello", role="judge", model="my-model"))
+    assert sdk.model_queries == 0
+    assert sdk.thread_args[0]["model"] == "my-model"
+
+
+def test_missing_catalog_default_fails_before_dispatch(tmp_path):
+    sdk = FakeSdk()
+    sdk.models = []
+    with pytest.raises(BackendUnavailable, match="Codex.*default model.*explicit"):
+        adapter(sdk, tmp_path).complete(CompletionRequest(prompt="hello", role="judge"))
+    assert sdk.thread_args == []
 
 
 def test_api_key_auth_is_rejected_before_thread_dispatch(tmp_path):
@@ -460,6 +492,18 @@ def test_prompt_sentinel_never_appears_in_logs_or_streams_on_sdk_exception(tmp_p
     captured = capsys.readouterr()
     assert sentinel not in captured.out
     assert sentinel not in captured.err
+
+
+def test_inaccessible_model_reports_safe_actionable_error(tmp_path, caplog, capsys):
+    sentinel = "PRIVATE-PROMPT-DO-NOT-LOG"
+    sdk = _RaisingSdk(json.dumps({"status": 400, "error": {
+        "code": "model_not_found", "message": sentinel,
+    }}))
+    with pytest.raises(BackendUnavailable, match="model.*not available.*explicit") as exc_info:
+        adapter(sdk, tmp_path).complete(CompletionRequest(prompt=sentinel, role="judge", model="missing"))
+    assert sentinel not in str(exc_info.value)
+    assert sentinel not in caplog.text
+    assert sentinel not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
