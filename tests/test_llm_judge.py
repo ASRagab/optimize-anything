@@ -11,11 +11,6 @@ import pytest
 from optimize_anything.llm_judge import (
     llm_judge_evaluator,
     analyze_for_dimensions,
-    _build_prompt,
-    _compute_weighted_score,
-    _parse_judge_response,
-    _parse_dimensions_response,
-    _strip_code_fences,
 )
 from optimize_anything.llm_backends.base import (
     BackendCapabilities,
@@ -427,67 +422,87 @@ class TestLlmJudgeIntegration:
 
 
 class TestComputeWeightedScore:
+    def evaluate(self, response, dimensions):
+        mock_response = MagicMock()
+        mock_response.choices[0].message.content = json.dumps(response)
+        with patch("litellm.completion", return_value=mock_response):
+            return llm_judge_evaluator("quality", model="openai/test", quality_dimensions=dimensions)("candidate")[0]
+
     def test_basic_weighted_average(self):
         dims = [{"name": "a", "weight": 0.7}, {"name": "b", "weight": 0.3}]
-        result = _compute_weighted_score({"a": 1.0, "b": 0.0}, dims)
+        result = self.evaluate({"a": 1.0, "b": 0.0}, dims)
         assert result == pytest.approx(0.7)
 
     def test_missing_dimension_treated_as_zero(self):
         dims = [{"name": "a", "weight": 0.5}, {"name": "b", "weight": 0.5}]
-        result = _compute_weighted_score({"a": 1.0}, dims)
+        result = self.evaluate({"a": 1.0}, dims)
         assert result == pytest.approx(0.5)
 
     def test_non_numeric_dimension_treated_as_zero(self):
         dims = [{"name": "a", "weight": 1.0}]
-        result = _compute_weighted_score({"a": "not-a-number"}, dims)
+        result = self.evaluate({"a": "not-a-number"}, dims)
         assert result == pytest.approx(0.0)
 
     def test_dimension_values_clamped(self):
         dims = [{"name": "a", "weight": 1.0}]
-        result = _compute_weighted_score({"a": 1.5}, dims)
+        result = self.evaluate({"a": 1.5}, dims)
         assert result == pytest.approx(1.0)
 
 
 class TestBuildPrompt:
+    def prompt(self, dimensions, constraints):
+        response = MagicMock()
+        response.choices[0].message.content = '{"score": 0.5}'
+        with patch("litellm.completion", return_value=response) as completion:
+            llm_judge_evaluator(
+                "maximize quality", model="openai/test", quality_dimensions=dimensions,
+                hard_constraints=constraints,
+            )("hello")
+        return completion.call_args.kwargs["messages"][1]["content"]
+
     def test_simple_prompt_used_without_dimensions(self):
-        prompt = _build_prompt(
-            candidate="hello",
-            objective="maximize quality",
-            quality_dimensions=[],
-            hard_constraints=[],
-        )
+        prompt = self.prompt([], [])
         assert "hello" in prompt
         assert "maximize quality" in prompt
         assert "Quality Dimensions" not in prompt
 
     def test_dimensions_prompt_used_with_dimensions(self):
         dims = [{"name": "clarity", "weight": 0.5}]
-        prompt = _build_prompt(
-            candidate="hello",
-            objective="maximize quality",
-            quality_dimensions=dims,
-            hard_constraints=["must be concise"],
-        )
+        prompt = self.prompt(dims, ["must be concise"])
         assert "Quality Dimensions" in prompt
         assert "clarity" in prompt
         assert "must be concise" in prompt
 
 
 class TestStripCodeFences:
+    def evaluate(self, response):
+        mock_response = MagicMock()
+        mock_response.choices[0].message.content = response
+        with patch("litellm.completion", return_value=mock_response):
+            return llm_judge_evaluator("quality", model="openai/test")("candidate")
+
     def test_strips_json_fence(self):
-        assert _strip_code_fences('```json\n{"a": 1}\n```') == '{"a": 1}'
+        assert self.evaluate('```json\n{"score": 0.7}\n```')[0] == 0.7
 
     def test_strips_plain_fence(self):
-        assert _strip_code_fences('```\n{"a": 1}\n```') == '{"a": 1}'
+        assert self.evaluate('```\n{"score": 0.7}\n```')[0] == 0.7
 
     def test_strips_fence_with_trailing_whitespace(self):
-        assert _strip_code_fences('```json\n{"a": 1}\n```  \n') == '{"a": 1}'
+        assert self.evaluate('```json\n{"score": 0.7}\n```  \n')[0] == 0.7
 
     def test_no_fence_passthrough(self):
-        assert _strip_code_fences('{"a": 1}') == '{"a": 1}'
+        assert self.evaluate('{"score": 0.7}')[0] == 0.7
 
 
 class TestParseDimensionsResponse:
+    def dimensions(self, response):
+        score = MagicMock()
+        score.choices[0].message.content = '{"score": 0.5, "reasoning": "ok"}'
+        discovery = MagicMock()
+        discovery.choices[0].message.content = response
+        with patch("litellm.completion", side_effect=[score, discovery]):
+            return analyze_for_dimensions("artifact", "quality", "openai/test")["suggested_dimensions"]
+
     def test_happy_path(self):
         response = json.dumps({
             "dimensions": [
@@ -495,7 +510,7 @@ class TestParseDimensionsResponse:
                 {"name": "brevity", "weight": 0.7, "score": 0.6, "description": "How short"},
             ]
         })
-        dims = _parse_dimensions_response(response)
+        dims = self.dimensions(response)
         assert len(dims) == 2
         assert dims[0]["name"] == "clarity"
         assert dims[0]["weight"] == pytest.approx(0.3)
@@ -508,7 +523,7 @@ class TestParseDimensionsResponse:
                 {"name": "a", "weight": 1.5, "score": -0.2, "description": "test"},
             ]
         })
-        dims = _parse_dimensions_response(response)
+        dims = self.dimensions(response)
         assert dims[0]["weight"] == 1.0
         assert dims[0]["score"] == 0.0
 
@@ -520,25 +535,25 @@ class TestParseDimensionsResponse:
                 {"name": "valid", "weight": 0.5, "score": 0.5, "description": "ok"},
             ]
         })
-        dims = _parse_dimensions_response(response)
+        dims = self.dimensions(response)
         assert len(dims) == 1
         assert dims[0]["name"] == "valid"
 
     def test_empty_response_raises(self):
-        with pytest.raises(RuntimeError, match="empty response"):
-            _parse_dimensions_response("")
+        with pytest.raises(RuntimeError, match="Dimension discovery.*empty"):
+            self.dimensions("")
 
     def test_malformed_json_raises(self):
         with pytest.raises(RuntimeError, match="malformed JSON"):
-            _parse_dimensions_response("{not json")
+            self.dimensions("{not json")
 
     def test_missing_dimensions_key_raises(self):
         with pytest.raises(RuntimeError, match="dimensions"):
-            _parse_dimensions_response('{"other": "stuff"}')
+            self.dimensions('{"other": "stuff"}')
 
     def test_empty_dimensions_array_raises(self):
         with pytest.raises(RuntimeError, match="dimensions"):
-            _parse_dimensions_response('{"dimensions": []}')
+            self.dimensions('{"dimensions": []}')
 
     def test_code_fences_stripped(self):
         response = '```json\n' + json.dumps({
@@ -546,7 +561,7 @@ class TestParseDimensionsResponse:
                 {"name": "a", "weight": 0.5, "score": 0.5, "description": "test"},
             ]
         }) + '\n```'
-        dims = _parse_dimensions_response(response)
+        dims = self.dimensions(response)
         assert len(dims) == 1
 
 

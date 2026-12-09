@@ -12,7 +12,12 @@ from optimize_anything.llm_backends.base import (
     AuthenticationError, BackendUnavailable, CompletionRequest, ConfigurationError, InvalidResponse, Timeout,
 )
 from optimize_anything.llm_backends.claude_backend import (
-    ClaudeCliBackend, _ProcessOutput, _run_bounded, _subscription_env, _TRANSPORT_SCHEMA,
+    ClaudeCliBackend, _ProcessOutput, _run_bounded,
+)
+
+REQUIRED_FLAGS = (
+    "--tools", "--disable-slash-commands", "--strict-mcp-config", "--mcp-config",
+    "--no-session-persistence", "--output-format", "--json-schema", "--permission-prompts",
 )
 
 
@@ -27,8 +32,7 @@ class FakeRunner:
         if "--version" in argv:
             return _ProcessOutput(0, b"2.1.278 (Claude Code)", b"")
         if "--help" in argv:
-            from optimize_anything.llm_backends.claude_backend import _REQUIRED_FLAGS
-            return _ProcessOutput(0, " ".join(_REQUIRED_FLAGS).encode(), b"")
+            return _ProcessOutput(0, " ".join(REQUIRED_FLAGS).encode(), b"")
         if "auth" in argv:
             return _ProcessOutput(0, json.dumps(self.auth).encode(), b"")
         assert Path(cwd).is_dir()
@@ -111,13 +115,18 @@ def test_timeout_is_typed_and_private_workspace_is_removed(tmp_path):
     assert not Path(runner.calls[-1][3]).exists()
 
 
-def test_scrubber_covers_paid_auth_and_keeps_saved_login_location():
-    env = _subscription_env({
+def test_scrubber_covers_paid_auth_and_keeps_saved_login_location(tmp_path):
+    executable = tmp_path / "claude"
+    executable.write_text("")
+    runner = FakeRunner()
+    adapter = ClaudeCliBackend(executable=str(executable), runner=runner, environ={
         "HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/config",
         "ANTHROPIC_BASE_URL": "bad", "AZURE_CLIENT_SECRET": "bad",
         "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": "bad", "CLAUDE_CODE_API_KEY_HELPER": "bad",
     })
-    assert env == {"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/config"}
+    adapter.preflight()
+    for _, _, env, _, _, _ in runner.calls:
+        assert env == {"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/config"}
 
 
 def test_external_schema_ref_is_rejected_before_completion(tmp_path):
@@ -172,8 +181,7 @@ class MissingFlagRunner(FakeRunner):
             self.calls.append(
                 (list(argv), kwargs["stdin"], kwargs["env"], kwargs["cwd"], kwargs["timeout"], kwargs["max_output"])
             )
-            from optimize_anything.llm_backends.claude_backend import _REQUIRED_FLAGS
-            flags = " ".join(flag for flag in _REQUIRED_FLAGS if flag != "--tools")
+            flags = " ".join(flag for flag in REQUIRED_FLAGS if flag != "--tools")
             return _ProcessOutput(0, flags.encode(), b"")
         return super().__call__(argv, **kwargs)
 
@@ -356,7 +364,10 @@ def test_user_schema_const_value_stays_off_argv(tmp_path):
         assert all(sentinel not in arg for arg in argv)
     completion_argv, completion_stdin, *_ = next(call for call in runner.calls if "-p" in call[0])
     assert sentinel in completion_stdin.decode()
-    assert completion_argv[completion_argv.index("--json-schema") + 1] == _TRANSPORT_SCHEMA
+    assert json.loads(completion_argv[completion_argv.index("--json-schema") + 1]) == {
+        "type": "object", "properties": {"payload": {"type": "string"}},
+        "required": ["payload"], "additionalProperties": False,
+    }
 
 
 def test_prompt_sentinel_stays_out_of_logs_and_output_on_success(tmp_path, caplog, capsys):
