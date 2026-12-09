@@ -1,5 +1,4 @@
-"""Allow running as ``python -m optimize_anything``."""
+from .cli import main
 
-from optimize_anything.cli import main
-
-raise SystemExit(main())
+if __name__ == "__main__":
+    raise SystemExit(main())

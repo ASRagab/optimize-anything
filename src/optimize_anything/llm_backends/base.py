@@ -1,35 +1,75 @@
-"""Provider-neutral, immutable single-completion contract."""
-
 from __future__ import annotations
 
 import math
-import uuid
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, Protocol
+from typing import Any, Literal, Mapping, Protocol, get_args
+from uuid import uuid4
 
-Role = Literal["proposer", "judge", "analysis", "score", "validation"]
-BackendName = Literal["api", "codex", "claude"]
-AuthClass = Literal["api", "subscription"]
-AuthSource = Literal["chatgpt", "claude_subscription", "openai_api", "anthropic_api", "other_api"]
+Role = Literal['proposer', 'judge', 'analysis', 'score', 'validation']
+BackendName = Literal['api', 'codex', 'claude']
+AuthClass = Literal['api', 'subscription']
+AuthSource = Literal['chatgpt', 'claude_subscription', 'openai_api', 'anthropic_api', 'other_api']
 JsonValue = Any
 
 
-def _freeze(value: Any) -> Any:
+class BackendError(Exception):
+    category = 'backend_error'
+
+
+class BackendUnavailable(BackendError):
+    category = 'backend_unavailable'
+
+
+class AuthenticationError(BackendError):
+    category = 'authentication'
+
+
+class RateLimitError(BackendError):
+    category = 'rate_limit'
+
+
+class QuotaExceeded(BackendError):
+    category = 'quota_exceeded'
+
+
+class Timeout(BackendError):
+    category = 'timeout'
+
+
+class Cancelled(BackendError):
+    category = 'cancelled'
+
+
+class InvalidResponse(BackendError):
+    category = 'invalid_response'
+
+
+class ConfigurationError(BackendError):
+    category = 'configuration'
+
+
+def _immutable(value):
+    if isinstance(value, (tuple, list)):
+        return tuple(map(_immutable, value))
     if isinstance(value, Mapping):
-        return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze(item) for item in value)
+        return MappingProxyType({str(key): _immutable(child) for key, child in value.items()})
     return value
 
 
 def thaw_json(value: Any) -> Any:
-    """Return plain JSON-compatible containers from an immutable contract value."""
-    if isinstance(value, Mapping):
-        return {key: thaw_json(item) for key, item in value.items()}
     if isinstance(value, tuple):
-        return [thaw_json(item) for item in value]
+        return list(map(thaw_json, value))
+    if isinstance(value, Mapping):
+        return {key: thaw_json(child) for key, child in value.items()}
     return value
+
+
+def _validate_model(model):
+    if model is not None and not (isinstance(model, str) and model.strip()):
+        raise ConfigurationError('model must be a non-empty string')
 
 
 @dataclass(frozen=True)
@@ -39,18 +79,13 @@ class SamplingOptions:
     max_output_tokens: int | None = None
 
     def __post_init__(self) -> None:
-        if self.temperature is not None and (
-            not math.isfinite(self.temperature) or self.temperature < 0
-        ):
-            raise ConfigurationError("temperature must be finite and nonnegative")
-        if self.top_p is not None and (
-            not math.isfinite(self.top_p) or not 0 < self.top_p <= 1
-        ):
-            raise ConfigurationError("top_p must be between zero and one")
-        if self.max_output_tokens is not None and (
-            not isinstance(self.max_output_tokens, int) or self.max_output_tokens < 1
-        ):
-            raise ConfigurationError("max_output_tokens must be positive")
+        temp, top, tokens = self.temperature, self.top_p, self.max_output_tokens
+        if temp is not None and not (math.isfinite(temp) and temp >= 0):
+            raise ConfigurationError('temperature must be finite and nonnegative')
+        if top is not None and not (math.isfinite(top) and 0 < top <= 1):
+            raise ConfigurationError('top_p must be between zero and one')
+        if tokens is not None and not (isinstance(tokens, int) and tokens > 0):
+            raise ConfigurationError('max_output_tokens must be positive')
 
 
 @dataclass(frozen=True)
@@ -64,34 +99,35 @@ class CompletionRequest:
     sampling: SamplingOptions | None = None
     system_prompt: str | None = None
     messages: tuple[Mapping[str, Any], ...] | None = None
-    prompt_contract_version: str = "1"
-    schema_contract_version: str = "1"
+    prompt_contract_version: str = '1'
+    schema_contract_version: str = '1'
 
     def __post_init__(self) -> None:
-        if not isinstance(self.prompt, str) or not self.prompt:
-            raise ConfigurationError("prompt must be a non-empty string")
-        if self.role not in ("proposer", "judge", "analysis", "score", "validation"):
-            raise ConfigurationError("unsupported completion role")
-        if self.model is not None and (not isinstance(self.model, str) or not self.model.strip()):
-            raise ConfigurationError("model must be a non-empty string")
-        if self.timeout_seconds is not None and (
-            not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0
-        ):
-            raise ConfigurationError("timeout must be finite and positive")
-        if self.output_schema is not None:
-            if not isinstance(self.output_schema, Mapping):
-                raise ConfigurationError("output schema must be a mapping")
-            object.__setattr__(self, "output_schema", _freeze(self.output_schema))
-        if not isinstance(self.json_mode, bool):
-            raise ConfigurationError("json_mode must be a boolean")
+        if not (isinstance(self.prompt, str) and self.prompt):
+            raise ConfigurationError('prompt must be a non-empty string')
+        if self.role not in get_args(Role):
+            raise ConfigurationError('unsupported completion role')
+        _validate_model(self.model)
+        timeout = self.timeout_seconds
+        if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
+            raise ConfigurationError('timeout must be finite and positive')
+        schema = self.output_schema
+        if schema is not None:
+            if not isinstance(schema, Mapping):
+                raise ConfigurationError('output schema must be a mapping')
+            object.__setattr__(self, 'output_schema', _immutable(schema))
+        if type(self.json_mode) is not bool:
+            raise ConfigurationError('json_mode must be a boolean')
         if self.sampling is not None and not isinstance(self.sampling, SamplingOptions):
-            raise ConfigurationError("sampling must be SamplingOptions")
-        if self.messages is not None:
-            if not isinstance(self.messages, (list, tuple)) or not self.messages:
-                raise ConfigurationError("messages must be a non-empty sequence")
-            if any(not isinstance(message, Mapping) for message in self.messages):
-                raise ConfigurationError("each message must be a mapping")
-            object.__setattr__(self, "messages", tuple(_freeze(message) for message in self.messages))
+            raise ConfigurationError('sampling must be SamplingOptions')
+        messages = self.messages
+        if messages is None:
+            return
+        if not (isinstance(messages, (tuple, list)) and messages):
+            raise ConfigurationError('messages must be a non-empty sequence')
+        if not all(isinstance(item, Mapping) for item in messages):
+            raise ConfigurationError('each message must be a mapping')
+        object.__setattr__(self, 'messages', _immutable(messages))
 
 
 @dataclass(frozen=True)
@@ -125,18 +161,17 @@ class CompletionResult:
     started_at: str | None = None
     duration_seconds: float | None = None
     retry_count: int = 0
-    prompt_contract_version: str = "1"
-    schema_contract_version: str = "1"
-    call_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    prompt_contract_version: str = '1'
+    schema_contract_version: str = '1'
+    call_id: str = field(default_factory=lambda: uuid4().hex)
 
     def __post_init__(self) -> None:
-        if self.structured is not None:
-            object.__setattr__(self, "structured", _freeze(self.structured))
+        object.__setattr__(self, 'structured', _immutable(self.structured))
 
 
 @dataclass(frozen=True)
 class BackendSpec:
-    backend: BackendName = "api"
+    backend: BackendName = 'api'
     model: str | None = None
     api_base: str | None = None
     api_fallback: bool = False
@@ -144,12 +179,11 @@ class BackendSpec:
     max_concurrency: int = 1
 
     def __post_init__(self) -> None:
-        if self.backend not in ("api", "codex", "claude"):
-            raise ConfigurationError("unsupported backend")
-        if self.model is not None and (not isinstance(self.model, str) or not self.model.strip()):
-            raise ConfigurationError("model must be a non-empty string")
+        if self.backend not in get_args(BackendName):
+            raise ConfigurationError('unsupported backend')
+        _validate_model(self.model)
         if self.max_concurrency < 1:
-            raise ConfigurationError("max_concurrency must be positive")
+            raise ConfigurationError('max_concurrency must be positive')
 
 
 @dataclass(frozen=True)
@@ -170,44 +204,6 @@ class BackendStatus:
     detail: str | None = None
 
 
-class BackendError(Exception):
-    """A normalized backend failure; never attach provider exception payloads."""
-
-    category = "backend_error"
-
-
-class BackendUnavailable(BackendError):
-    category = "backend_unavailable"
-
-
-class AuthenticationError(BackendError):
-    category = "authentication"
-
-
-class RateLimitError(BackendError):
-    category = "rate_limit"
-
-
-class QuotaExceeded(BackendError):
-    category = "quota_exceeded"
-
-
-class Timeout(BackendError):
-    category = "timeout"
-
-
-class Cancelled(BackendError):
-    category = "cancelled"
-
-
-class InvalidResponse(BackendError):
-    category = "invalid_response"
-
-
-class ConfigurationError(BackendError):
-    category = "configuration"
-
-
 class CompletionBackend(Protocol):
     capabilities: BackendCapabilities
 
@@ -217,10 +213,25 @@ class CompletionBackend(Protocol):
 
 
 def validate_capabilities(request: CompletionRequest, capabilities: BackendCapabilities) -> None:
-    """Reject unsupported controls before any provider dispatch."""
-    if request.output_schema is not None and not capabilities.structured_output:
-        raise ConfigurationError("backend does not support structured output")
-    if request.model is not None and not capabilities.model_override:
-        raise ConfigurationError("backend does not support model override")
-    if request.sampling is not None and not capabilities.sampling:
-        raise ConfigurationError("backend does not support sampling controls")
+    for attribute, feature, description in (
+        ('output_schema', 'structured_output', 'structured output'),
+        ('model', 'model_override', 'model override'),
+        ('sampling', 'sampling', 'sampling controls'),
+    ):
+        if getattr(request, attribute) is not None and not getattr(capabilities, feature):
+            raise ConfigurationError(f'backend does not support {description}')
+
+
+def _started():
+    return datetime.now(timezone.utc).isoformat(), time.monotonic()
+
+
+def _result(request, backend, model, text, *, timing, auth_source, actual_model, structured, usage):
+    timestamp, start = timing
+    return CompletionResult(
+        text, structured, backend, backend, model, actual_model,
+        'api' if backend == 'api' else 'subscription', auth_source,
+        usage=usage, started_at=timestamp, duration_seconds=time.monotonic() - start,
+        role=request.role, prompt_contract_version=request.prompt_contract_version,
+        schema_contract_version=request.schema_contract_version,
+    )

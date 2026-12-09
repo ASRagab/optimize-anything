@@ -1,171 +1,157 @@
-"""API completion adapter with local JSON Schema validation."""
-
 from __future__ import annotations
 
 import json
 import math
-import time
-from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
 from .base import (
-    AuthSource,
-    AuthenticationError,
-    BackendCapabilities,
-    BackendStatus,
-    BackendUnavailable,
-    Cancelled,
-    CompletionRequest,
-    CompletionResult,
-    ConfigurationError,
-    InvalidResponse,
-    QuotaExceeded,
-    RateLimitError,
-    Timeout,
-    Usage,
-    thaw_json,
-    validate_capabilities,
+    AuthSource, AuthenticationError, BackendCapabilities, BackendStatus, BackendUnavailable,
+    Cancelled, CompletionRequest, CompletionResult, ConfigurationError, InvalidResponse,
+    QuotaExceeded, RateLimitError, Timeout, Usage, _result, _started, thaw_json, validate_capabilities,
 )
 from .schema import strip_code_fences
 
-_SCHEMA_KEYS = {
-    "type", "properties", "required", "additionalProperties", "items", "enum", "const",
-    "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "description",
-    "title", "default", "examples", "$schema",
-}
-_TYPES = {"object", "array", "string", "number", "integer", "boolean", "null"}
+_KEYWORDS = set(('type properties required additionalProperties items enum const minimum maximum '
+                 'minLength maxLength minItems maxItems description title default examples $schema').split())
+_TYPES = dict(object=dict, array=list, string=str, integer=int, number=(int, float),
+              boolean=bool, null=type(None))
+_SIZE_LIMITS = ('minLength', 'maxLength', 'minItems', 'maxItems')
+_RANGE_LIMITS = ('minimum', 'maximum')
 
 
-def _check_schema(schema: Mapping[str, Any]) -> None:
-    unknown = set(schema) - _SCHEMA_KEYS
-    if unknown:
-        raise ConfigurationError("unsupported JSON Schema keyword")
-    kind = schema.get("type")
-    if kind is not None and (not isinstance(kind, str) or kind not in _TYPES):
-        raise ConfigurationError("unsupported JSON Schema type")
-    properties = schema.get("properties", {})
-    if not isinstance(properties, Mapping):
-        raise ConfigurationError("schema properties must be an object")
-    for child in properties.values():
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _check_schema(schema):
+    if not _KEYWORDS.issuperset(schema):
+        raise ConfigurationError('unsupported JSON Schema keyword')
+    kind = schema.get('type')
+    if kind is not None and not (isinstance(kind, str) and kind in _TYPES):
+        raise ConfigurationError('unsupported JSON Schema type')
+    children = schema.get('properties', {})
+    if not isinstance(children, Mapping):
+        raise ConfigurationError('schema properties must be an object')
+    for child in children.values():
         if not isinstance(child, Mapping):
-            raise ConfigurationError("schema property must be an object")
+            raise ConfigurationError('schema property must be an object')
         _check_schema(child)
-    items = schema.get("items")
-    if items is not None:
-        if not isinstance(items, Mapping):
-            raise ConfigurationError("schema items must be an object")
-        _check_schema(items)
-    required = schema.get("required", ())
-    if not isinstance(required, (list, tuple)) or any(not isinstance(k, str) for k in required):
-        raise ConfigurationError("schema required must be a list of strings")
-    additional = schema.get("additionalProperties", True)
-    if not isinstance(additional, bool):
-        raise ConfigurationError("schema additionalProperties must be a boolean")
-    if "enum" in schema and not isinstance(schema["enum"], (list, tuple)):
-        raise ConfigurationError("schema enum must be an array")
-    for key in ("minimum", "maximum"):
-        value = schema.get(key)
-        if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool)
-                                  or not math.isfinite(value)):
-            raise ConfigurationError("schema numeric bound must be finite")
-    for key in ("minLength", "maxLength", "minItems", "maxItems"):
-        value = schema.get(key)
-        if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
-            raise ConfigurationError("schema size bound must be nonnegative")
+    child = schema.get('items')
+    if child is not None:
+        if not isinstance(child, Mapping):
+            raise ConfigurationError('schema items must be an object')
+        _check_schema(child)
+    required = schema.get('required', ())
+    if not (isinstance(required, (tuple, list)) and all(isinstance(name, str) for name in required)):
+        raise ConfigurationError('schema required must be a list of strings')
+    if type(schema.get('additionalProperties', True)) is not bool:
+        raise ConfigurationError('schema additionalProperties must be a boolean')
+    if not isinstance(schema.get('enum', ()), (tuple, list)):
+        raise ConfigurationError('schema enum must be an array')
+    for name in _RANGE_LIMITS:
+        bound = schema.get(name)
+        if bound is not None and not (_number(bound) and math.isfinite(bound)):
+            raise ConfigurationError('schema numeric bound must be finite')
+    for name in _SIZE_LIMITS:
+        bound = schema.get(name)
+        if bound is not None and not (isinstance(bound, int) and not isinstance(bound, bool) and bound >= 0):
+            raise ConfigurationError('schema size bound must be nonnegative')
 
 
-def _valid(value: Any, schema: Mapping[str, Any]) -> bool:
-    kind = schema.get("type")
-    matches = {
-        "object": lambda: isinstance(value, dict),
-        "array": lambda: isinstance(value, list),
-        "string": lambda: isinstance(value, str),
-        "number": lambda: isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value),
-        "integer": lambda: isinstance(value, int) and not isinstance(value, bool),
-        "boolean": lambda: isinstance(value, bool),
-        "null": lambda: value is None,
-    }
-    if kind and not matches[kind]():
+def _in_range(value, schema, lower, upper):
+    return not (value < schema.get(lower, -math.inf) or value > schema.get(upper, math.inf))
+
+
+def _valid(value, schema):
+    kind = schema.get('type')
+    if kind is not None and not isinstance(value, _TYPES[kind]):
         return False
-    if "const" in schema and value != schema["const"]:
+    if kind in ('integer', 'number') and isinstance(value, bool):
         return False
-    if "enum" in schema and value not in schema["enum"]:
+    if kind == 'number' and not math.isfinite(value):
+        return False
+    if 'const' in schema and value != schema['const']:
+        return False
+    if 'enum' in schema and value not in schema['enum']:
         return False
     if isinstance(value, dict):
-        props = schema.get("properties", {})
-        if any(key not in value for key in schema.get("required", ())):
+        children = schema.get('properties', {})
+        if not value.keys() >= set(schema.get('required', ())):
             return False
-        if schema.get("additionalProperties") is False and any(key not in props for key in value):
-            return False
-        if any(not _valid(item, props[key]) for key, item in value.items() if key in props):
-            return False
+        additional = schema.get('additionalProperties', True)
+        return all(_valid(item, children[key]) if key in children else additional for key, item in value.items())
     if isinstance(value, list):
-        if "items" in schema and any(not _valid(item, schema["items"]) for item in value):
+        if 'items' in schema and not all(_valid(item, schema['items']) for item in value):
             return False
-        if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", float("inf")):
-            return False
+        return _in_range(len(value), schema, 'minItems', 'maxItems')
     if isinstance(value, str):
-        if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", float("inf")):
-            return False
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if value < schema.get("minimum", float("-inf")) or value > schema.get("maximum", float("inf")):
-            return False
+        return _in_range(len(value), schema, 'minLength', 'maxLength')
+    if _number(value):
+        return _in_range(value, schema, *_RANGE_LIMITS)
     return True
 
 
 def validate_structured(text: str, schema: Mapping[str, Any]) -> Any:
-    """Parse and validate a response locally, without echoing provider content."""
     _check_schema(schema)
     cleaned = strip_code_fences(text)
     try:
-        parsed = json.loads(cleaned)
+        value = json.loads(cleaned)
     except (ValueError, TypeError):
-        raise InvalidResponse("provider returned malformed JSON") from None
-    if not _valid(parsed, schema):
-        raise InvalidResponse("provider response did not satisfy output schema")
-    return parsed
+        raise InvalidResponse('provider returned malformed JSON') from None
+    if not _valid(value, schema):
+        raise InvalidResponse('provider response did not satisfy output schema')
+    return value
 
 
-def _error_for(exc: Exception) -> Exception:
-    name = type(exc).__name__.lower()
-    if "cancel" in name:
-        return Cancelled("API completion cancelled")
-    if "timeout" in name:
-        return Timeout("API completion timed out")
-    if "authentication" in name or "permission" in name or "unauthorized" in name:
-        return AuthenticationError("API authentication failed")
-    if "quota" in name or "budget" in name:
-        return QuotaExceeded("API quota exceeded")
-    if "ratelimit" in name or "rate_limit" in name:
-        return RateLimitError("API rate limited")
-    if "badrequest" in name or "invalidrequest" in name:
-        return ConfigurationError("API rejected completion request")
-    return BackendUnavailable(f"API completion unavailable ({type(exc).__name__})")
+def _api_failure(exc):
+    class_name = type(exc).__name__
+    lower = class_name.lower()
+    for fragments, error, detail in (
+        (('cancel',), Cancelled, 'completion cancelled'),
+        (('timeout',), Timeout, 'completion timed out'),
+        (('authentication', 'permission', 'unauthorized'), AuthenticationError, 'authentication failed'),
+        (('quota', 'budget'), QuotaExceeded, 'quota exceeded'),
+        (('ratelimit', 'rate_limit'), RateLimitError, 'rate limited'),
+        (('badrequest', 'invalidrequest'), ConfigurationError, 'rejected completion request'),
+    ):
+        if any(fragment in lower for fragment in fragments):
+            return error(f'API {detail}')
+    return BackendUnavailable(f'API completion unavailable ({class_name})')
 
 
-def _usage(response: Any) -> Usage | None:
-    raw = getattr(response, "usage", None)
-    if raw is None:
+def _extract_usage(response):
+    fields = getattr(response, 'usage', None)
+    if fields is None:
         return None
-    def get(name: str) -> Any:
-        return raw.get(name) if isinstance(raw, Mapping) else getattr(raw, name, None)
-    return Usage(
-        input_tokens=get("prompt_tokens"),
-        output_tokens=get("completion_tokens"),
-        total_tokens=get("total_tokens"),
-    )
+    names = ('prompt_tokens', 'completion_tokens', 'total_tokens')
+    values = (fields.get(name) if isinstance(fields, Mapping) else getattr(fields, name, None) for name in names)
+    return Usage(*values)
 
 
 def model_environment(model: str) -> dict[str, Any]:
-    """Inspect provider credentials within the LiteLLM adapter boundary."""
-    import litellm
+    from litellm import validate_environment
 
-    return litellm.validate_environment(model)
+    return validate_environment(model)
+
+
+def _auth_source(model: str | None) -> AuthSource:
+    if model and model.startswith('anthropic/'):
+        return 'anthropic_api'
+    if model and model.startswith(('openai/', 'azure/')):
+        return 'openai_api'
+    return 'other_api'
+
+
+def _messages(request):
+    if request.messages is not None:
+        return thaw_json(request.messages)
+    user = dict(role='user', content=request.prompt)
+    if request.system_prompt is None:
+        return [user]
+    return [dict(role='system', content=request.system_prompt), user]
 
 
 class LiteLLMBackend:
-    """Preserve LiteLLM model and API-base behavior behind the shared contract."""
-
     capabilities = BackendCapabilities(usage_reporting=True)
 
     def __init__(
@@ -177,71 +163,43 @@ class LiteLLMBackend:
         self._completion = completion
 
     def preflight(self) -> BackendStatus:
-        return BackendStatus(ready=True, backend="api", auth_class="api",
-                             auth_source=self._auth_source(self.model))
-
-    @staticmethod
-    def _auth_source(model: str | None) -> AuthSource:
-        if model and (model.startswith("openai/") or model.startswith("azure/")):
-            return "openai_api"
-        if model and model.startswith("anthropic/"):
-            return "anthropic_api"
-        return "other_api"
+        return BackendStatus(True, 'api', 'api', _auth_source(self.model))
 
     def complete(self, request: CompletionRequest) -> CompletionResult:
         validate_capabilities(request, self.capabilities)
         model = request.model or self.model
         if not model:
-            raise ConfigurationError("API model is required")
-        if request.output_schema is not None:
-            _check_schema(request.output_schema)
-        if request.messages is not None:
-            messages = thaw_json(request.messages)
-        else:
-            messages = []
-            if request.system_prompt is not None:
-                messages.append({"role": "system", "content": request.system_prompt})
-            messages.append({"role": "user", "content": request.prompt})
-        kwargs: dict[str, Any] = {"model": model, "messages": messages}
-        if request.role == "proposer":
-            kwargs.update(num_retries=3, drop_params=True)
-        if request.timeout_seconds is not None:
-            kwargs["timeout"] = request.timeout_seconds
-        if request.output_schema is not None or request.json_mode:
-            kwargs["response_format"] = {"type": "json_object"}
-        if request.sampling is not None:
-            if request.sampling.temperature is not None:
-                kwargs["temperature"] = request.sampling.temperature
-            if request.sampling.top_p is not None:
-                kwargs["top_p"] = request.sampling.top_p
-            if request.sampling.max_output_tokens is not None:
-                kwargs["max_tokens"] = request.sampling.max_output_tokens
-        if self.api_base:
-            kwargs["base_url"] = self.api_base
+            raise ConfigurationError('API model is required')
+        schema = request.output_schema
+        if schema is not None:
+            _check_schema(schema)
+        options = dict(model=model, messages=_messages(request))
+        if request.role == 'proposer':
+            options.update(num_retries=3, drop_params=True)
+        if request.json_mode or schema is not None:
+            options['response_format'] = dict(type='json_object')
+        sampling = request.sampling
+        controls = dict(timeout=request.timeout_seconds, base_url=self.api_base or None,
+                        temperature=getattr(sampling, 'temperature', None),
+                        top_p=getattr(sampling, 'top_p', None),
+                        max_tokens=getattr(sampling, 'max_output_tokens', None))
+        options.update((key, value) for key, value in controls.items() if value is not None)
         completion = self._completion
         if completion is None:
-            import litellm
-            completion = litellm.completion
-        started_at = datetime.now(timezone.utc).isoformat()
-        start = time.monotonic()
+            from litellm import completion
+
+        timing = _started()
         try:
-            response = completion(**kwargs)
+            response = completion(**options)
         except Exception as exc:
-            raise _error_for(exc) from None
+            raise _api_failure(exc) from None
         try:
-            content = response.choices[0].message.content
+            text = response.choices[0].message.content
         except (AttributeError, IndexError, KeyError, TypeError):
-            raise InvalidResponse("API response did not include completion content") from None
-        if not isinstance(content, str) or not content:
-            raise InvalidResponse("API response content was empty or non-text")
-        structured = None
-        if request.output_schema is not None:
-            structured = validate_structured(content, request.output_schema)
-        return CompletionResult(
-            text=content, structured=structured, requested_backend="api", actual_backend="api",
-            requested_model=model, actual_model=getattr(response, "model", None) or model,
-            auth_class="api", auth_source=self._auth_source(model), usage=_usage(response),
-            role=request.role, started_at=started_at, duration_seconds=time.monotonic() - start,
-            prompt_contract_version=request.prompt_contract_version,
-            schema_contract_version=request.schema_contract_version,
-        )
+            raise InvalidResponse('API response did not include completion content') from None
+        if not isinstance(text, str) or not text:
+            raise InvalidResponse('API response content was empty or non-text')
+        structured = validate_structured(text, schema) if schema is not None else None
+        return _result(request, 'api', model, text, timing=timing, auth_source=_auth_source(model),
+                       actual_model=getattr(response, 'model', None) or model, structured=structured,
+                       usage=_extract_usage(response))
