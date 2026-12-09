@@ -18,10 +18,11 @@ def _resolve_backend(config: Mapping[str, Any], *, role: Role) -> Any:
     from .llm_backends.base import BackendSpec
     from .llm_backends.factory import create_backend
 
-    options = {key: config.get(key) for key in ("model", "api_base", "api_fallback_model")}
-    options.update(backend=config.get("backend", "api"), api_fallback=config.get("api_fallback", False),
-                   max_concurrency=config.get("max_concurrency", 1))
-    return create_backend(BackendSpec(**options), role=role)
+    return create_backend(BackendSpec(
+        backend=config.get("backend", "api"), model=config.get("model"), api_base=config.get("api_base"),
+        api_fallback=config.get("api_fallback", False), api_fallback_model=config.get("api_fallback_model"),
+        max_concurrency=config.get("max_concurrency", 1),
+    ), role=role)
 
 
 def _failure(error, reasoning):

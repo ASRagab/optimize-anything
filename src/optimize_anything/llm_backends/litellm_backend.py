@@ -186,7 +186,9 @@ class LiteLLMBackend:
         options.update((key, value) for key, value in controls.items() if value is not None)
         completion = self._completion
         if completion is None:
-            from litellm import completion
+            from litellm import completion as litellm_completion
+
+            completion = litellm_completion
 
         timing = _started()
         try:

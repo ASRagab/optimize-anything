@@ -71,14 +71,17 @@ def _run_bounded(
     with subprocess.Popen(argv, stdin=pipe, stdout=pipe, stderr=pipe,
                           cwd=cwd, env=env, start_new_session=True) as process:
         deadline = time.monotonic() + timeout
-        output = {process.stdout: bytearray(), process.stderr: bytearray()}
+        assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+        streams = {stream.fileno(): stream for stream in (process.stdin, process.stdout, process.stderr)}
+        stdout_fd, stderr_fd = process.stdout.fileno(), process.stderr.fileno()
+        output = {stdout_fd: bytearray(), stderr_fd: bytearray()}
         pending = memoryview(stdin)
         size = 0
         try:
             with selectors.DefaultSelector() as poller:
-                for stream in output:
-                    os.set_blocking(stream.fileno(), False)
-                    poller.register(stream, selectors.EVENT_READ)
+                for fd in output:
+                    os.set_blocking(fd, False)
+                    poller.register(fd, selectors.EVENT_READ)
                 if pending:
                     os.set_blocking(process.stdin.fileno(), False)
                     poller.register(process.stdin, selectors.EVENT_WRITE)
@@ -86,7 +89,6 @@ def _run_bounded(
                     process.stdin.close()
                 while poller.get_map():
                     for key, mode in poller.select(min(_remaining(deadline), 0.25)):
-                        stream = key.fileobj
                         if mode == selectors.EVENT_WRITE:
                             try:
                                 pending = pending[os.write(key.fd, pending[:65536]):]
@@ -103,16 +105,16 @@ def _run_bounded(
                             size += len(data)
                             if size > max_output:
                                 raise InvalidResponse('Claude output exceeded the configured limit')
-                            output[stream].extend(data)
+                            output[key.fd].extend(data)
                             keep_open = bool(data)
                         if not keep_open:
-                            poller.unregister(stream)
-                            stream.close()
+                            poller.unregister(key.fd)
+                            streams[key.fd].close()
             try:
                 code = process.wait(timeout=_remaining(deadline))
             except subprocess.TimeoutExpired:
                 raise Timeout('Claude completion timed out') from None
-            return _ProcessOutput(code, bytes(output[process.stdout]), bytes(output[process.stderr]))
+            return _ProcessOutput(code, bytes(output[stdout_fd]), bytes(output[stderr_fd]))
         finally:
             _terminate(process)
 

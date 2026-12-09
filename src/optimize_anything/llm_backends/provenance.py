@@ -26,9 +26,9 @@ def completion_event(result: CompletionResult, *, call_id: str | None = None) ->
 
 
 def aggregate_provenance(events: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    counts = {field: Counter() for field in _COUNTS}
+    counts: dict[str, Counter[str]] = {field: Counter() for field in _COUNTS}
     tokens = dict.fromkeys(_TOKENS, 0)
-    causes = Counter()
+    causes: Counter[str] = Counter()
     routes = set()
     size = 0
     for event in events:

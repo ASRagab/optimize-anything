@@ -97,8 +97,8 @@ def build_optimize_summary(
         total_metric_calls=calls,
         score_summary=dict(
             initial=initial, latest=latest, best=best,
-            delta_latest_vs_initial=round(latest - initial, 6) if scores else None,
-            delta_best_vs_initial=round(best - initial, 6) if scores else None,
+            delta_latest_vs_initial=round(latest - initial, 6) if latest is not None and initial is not None else None,
+            delta_best_vs_initial=round(best - initial, 6) if best is not None and initial is not None else None,
             num_candidates=count,
         ),
         top_diagnostics=diagnostics,

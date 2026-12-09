@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +32,7 @@ def create_backend(spec: BackendSpec, *, role: Role, coordinator: RunCoordinator
     if coordinator is None:
         coordinator = RunCoordinator.from_environment()
     provider = spec.backend
+    primary: CompletionBackend
     if provider == 'api':
         primary = LiteLLMBackend(spec.model, api_base=spec.api_base)
         return primary if coordinator is None else _CoordinatedBackend(primary, None, coordinator)
@@ -63,7 +64,7 @@ class _CoordinatedBackend:
         return self.backend.preflight()
 
     def complete(self, request: CompletionRequest) -> CompletionResult:
-        wait = nullcontext()
+        wait: AbstractContextManager[None] = nullcontext()
         coordinator = self.coordinator
         if coordinator is not None and self.provider is not None:
             wait = coordinator.slot(self.provider, timeout_seconds=request.timeout_seconds)

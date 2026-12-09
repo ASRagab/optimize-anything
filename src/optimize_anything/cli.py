@@ -5,7 +5,7 @@ import inspect
 import json
 import shlex
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, TypedDict
 
 from .llm_backends.base import Role
 from .model_defaults import DEFAULT_EVALUATOR_MODEL
@@ -13,6 +13,12 @@ from .preflight import _preflight_command_evaluator, _preflight_http_evaluator
 
 
 EvaluatorFn = Callable[..., tuple[float, dict[str, Any]]]
+
+
+class _ScoreRangeOptions(TypedDict, total=False):
+    score_range: str
+
+
 _BACKENDS = ("api", "codex", "claude")
 _API_BASE_HELP = "Override API base URL for litellm calls."
 
@@ -248,7 +254,10 @@ def _resolve_evaluator(
         from .jev_judge import jev_judge_evaluator
 
         try:
-            return jev_judge_evaluator(goal, model=jev_model, **rubric), f"Jev judge ({jev_model})"
+            return jev_judge_evaluator(
+                goal, model=jev_model, quality_dimensions=rubric["quality_dimensions"],
+                hard_constraints=rubric["hard_constraints"],
+            ), f"Jev judge ({jev_model})"
         except ValueError as error:
             return None, f"Error: {error}"
     if source_count > 1:
@@ -276,17 +285,18 @@ def _resolve_evaluator(
 
     from .evaluators import command_evaluator, http_evaluator
 
-    options = {"score_range": score_range} if score_range == "any" else {}
+    options: _ScoreRangeOptions = {"score_range": score_range} if score_range == "any" else {}
     if evaluator_command:
         cwd = evaluator_cwd if evaluator_cwd is not None else intake.get("evaluator_cwd")
-        error = _preflight_command_evaluator(evaluator_command, cwd=cwd, **options)
-        if error is not None:
-            return None, error
+        preflight_error = _preflight_command_evaluator(evaluator_command, cwd=cwd, **options)
+        if preflight_error is not None:
+            return None, preflight_error
         evaluator = _call_factory_with_compat(command_evaluator, evaluator_command, cwd=cwd, task_model=task_model, **options)
         return evaluator, shlex.join(evaluator_command)
-    error = _preflight_http_evaluator(evaluator_url, **options)
-    if error is not None:
-        return None, error
+    assert evaluator_url is not None
+    preflight_error = _preflight_http_evaluator(evaluator_url, **options)
+    if preflight_error is not None:
+        return None, preflight_error
     return _call_factory_with_compat(http_evaluator, evaluator_url, task_model=task_model, **options), evaluator_url
 
 
@@ -319,6 +329,7 @@ def _load_and_normalize_intake_spec(*, intake_json: str | None, intake_file: str
         return None
     try:
         if intake_file is None:
+            assert intake_json is not None
             data = json.loads(intake_json)
         else:
             with open(intake_file) as source:

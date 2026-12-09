@@ -118,7 +118,7 @@ def jev_judge_evaluator(
         try:
             return _score(_ask(http, body, headers), dims, constraints)
         except _JevError as error:
-            info = dict.fromkeys((dim["name"] for dim in dims), 0.0)
+            info: dict[str, Any] = dict.fromkeys((dim["name"] for dim in dims), 0.0)
             info.update(error=f"Jev call failed: {error}", reasoning="Jev call failed; returned fallback score 0.0.")
             return 0.0, info
 

@@ -111,7 +111,7 @@ def llm_judge_evaluator(
             result = judge.complete(prompt, role, schema)
             raw = result.text
         except Exception as error:
-            info = dict.fromkeys(names, 0.0)
+            info: dict[str, Any] = dict.fromkeys(names, 0.0)
             info.update(error=f"LLM call failed: {type(error).__name__}: {error}",
                         reasoning="LLM judge call failed; returned fallback score 0.0.")
             if isinstance(error, InvalidResponse):
@@ -185,7 +185,7 @@ def analyze_for_dimensions(
         "Avoid broad measures of overall quality. "
         'Each object needs a snake_case "name", relative "weight", current "score", and one-sentence "description". '
         "Keep weight and score in [0.0, 1.0], and make the weights sum to approximately 1.0.\n\n"
-        '## Required JSON Output\nReturn an object with the array "dimensions".\n\n'
+        '## Required JSON Output\nReturn a JSON object with:\n- "dimensions": array of dimension objects as described above\n\n'
         'Example:\n{"dimensions": [{"name": "setup_time", "weight": 0.25, "score": 0.7, '
         '"description": "Time required to complete setup."}]}\n'
     )

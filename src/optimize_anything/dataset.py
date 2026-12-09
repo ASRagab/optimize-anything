@@ -3,7 +3,7 @@ from pathlib import Path
 
 
 def load_dataset(path: str) -> list[dict]:
-    rows = []
+    rows: list[dict] = []
     try:
         with Path(path).open(encoding="utf-8") as source:
             for number, line in enumerate(source, 1):

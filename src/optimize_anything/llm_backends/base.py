@@ -205,7 +205,8 @@ class BackendStatus:
 
 
 class CompletionBackend(Protocol):
-    capabilities: BackendCapabilities
+    @property
+    def capabilities(self) -> BackendCapabilities: ...
 
     def preflight(self) -> BackendStatus: ...
 

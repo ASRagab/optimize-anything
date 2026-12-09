@@ -638,6 +638,8 @@ class TestAnalyzeForDimensions:
 
         assert call_count == 2
         assert all("temperature" not in kwargs for kwargs in captured_calls)
+        discovery_messages = captured_calls[1]["messages"]
+        assert '- "dimensions":' in discovery_messages[1]["content"]
 
     def test_explicit_temperature_is_forwarded_to_both_llm_calls(self):
         score_response = json.dumps({"score": 0.5, "reasoning": "ok"})

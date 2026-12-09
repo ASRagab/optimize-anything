@@ -35,6 +35,7 @@ dev = [
     "pytest",
     "pytest-cov>=7.0.0",
     "radon>=6.0.1",
+    "types-jsonschema>=4.26.0.20261006",
 ]
 
 [build-system]

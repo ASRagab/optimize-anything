@@ -44,7 +44,7 @@ class FallbackBackend:
         self.coordinator = coordinator
         self.capabilities = getattr(primary, 'capabilities', BackendCapabilities())
         self._ready = fallback_ready or (lambda: _environment_ready(source_backend, fallback_model))
-        self._preflight_failure = None
+        self._preflight_failure: str | None = None
         self._circuits: dict[str, str] = {}
         self._lock = Lock()
 
@@ -113,7 +113,7 @@ class FallbackBackend:
 
     def complete(self, request: CompletionRequest) -> CompletionResult:
         reason, result = self._choose(request)
-        routing = {}
+        routing: dict[str, object] = {}
         if reason is not None:
             if not self._available():
                 raise BackendUnavailable('API fallback is not ready')

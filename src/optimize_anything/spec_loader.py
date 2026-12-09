@@ -65,8 +65,8 @@ def load_spec(spec_path: str | Path) -> dict[str, Any]:
         ("string", ("cache_from",)),
         ("non-negative number", ("early_stop_threshold",)),
     )
-    for kind, fields in groups:
-        for field in fields:
+    for kind, group_fields in groups:
+        for field in group_fields:
             if field in optimization:
                 value = _checked(f"optimization.{field}", optimization[field], kind)
                 if field in {"seed_file", "cache_from"}:
