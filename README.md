@@ -233,6 +233,7 @@ optimize-anything optimize seed.txt \
 
 - Single-role commands use `--analysis-backend` (`analyze`) or `--judge-backend` (`score`). `validate --providers` also accepts `codex`, `codex:<model>`, `claude`, and `claude:<model>`.
 - Structured TOML spec files set roles with tables such as `[model.proposer] backend = "codex"` and `[model.judge] backend = "claude"`.
+- When no Codex model is specified, the backend uses the default from the authenticated account's model catalog. If the catalog has no default, select an available model explicitly.
 - Subscription calls are serialized per provider by default (`--subscription-concurrency 1`).
 - A failed subscription call can fall back to a same-vendor API only when a matching key and fallback model exist. The CLI prints a billing warning first. `--no-api-fallback` makes every subscription failure final.
 - Claude support is local-only and experimental. Use of a subscription through a third-party tool carries provider-policy risk.
