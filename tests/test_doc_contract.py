@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -25,13 +26,6 @@ def _combined_docs_text() -> str:
 def _assert_contains_terms(*, text: str, terms: list[str], label: str) -> None:
     missing = [term for term in terms if term not in text]
     assert not missing, f"{label} is missing required terms: {', '.join(missing)}"
-
-
-def _assert_source_defines_keys(*, source: str, keys: list[str], label: str) -> None:
-    missing = [
-        key for key in keys if re.search(rf'["\']{re.escape(key)}["\']\s*:', source) is None
-    ]
-    assert not missing, f"{label} is missing required keys: {', '.join(missing)}"
 
 
 def test_intake_schema_fields_are_documented():
@@ -70,12 +64,10 @@ def test_optimize_output_keys_are_documented_and_in_runtime_contract():
         label="docs",
     )
 
-    result_contract_source = _read_text(Path("src/optimize_anything/result_contract.py"))
-    _assert_source_defines_keys(
-        source=result_contract_source,
-        keys=required_keys,
-        label="src/optimize_anything/result_contract.py",
-    )
+    from optimize_anything.result_contract import build_optimize_summary
+
+    result = SimpleNamespace(val_aggregate_scores=[0.0, 0.0, 0.0], best_candidate="artifact", total_metric_calls=3)
+    assert set(required_keys) <= build_optimize_summary(result).keys()
 
 
 def test_cli_intake_flags_are_documented_and_in_runtime():
@@ -121,12 +113,11 @@ def test_removed_server_artifacts_not_referenced_in_active_docs():
         assert term not in docs_text, f"active docs still reference removed artifact: {term}"
 
 
-def test_validate_subcommand_is_documented_and_in_runtime():
+def test_validate_subcommand_is_documented_and_in_runtime(capsys):
     docs_text = _combined_docs_text()
     _assert_contains_terms(text=docs_text, terms=["validate"], label="docs")
 
-    cli_source = _read_text(Path("src/optimize_anything/cli.py"))
-    _assert_contains_terms(text=cli_source, terms=["validate_parser", "_cmd_validate"], label="src/optimize_anything/cli.py")
+    assert "--providers" in _help_text("validate", capsys)
 
 
 def test_all_command_markdown_files_have_name_and_description_frontmatter():
@@ -276,9 +267,11 @@ def test_jev_key_variable_name_matches_runtime_and_help(capsys):
         )
 
 
-def test_jev_flag_documented_on_every_parser_that_accepts_it():
-    cli_source = _read_text(Path("src/optimize_anything/cli.py"))
-    assert cli_source.count('"--jev-model"') == 2  # optimize and score only
+def test_jev_flag_documented_on_every_parser_that_accepts_it(capsys):
+    for command in ("optimize", "score"):
+        assert "--jev-model" in _help_text(command, capsys)
+    for command in ("analyze", "validate"):
+        assert "--jev-model" not in _help_text(command, capsys)
     for command in ("analyze", "validate", "compare"):
         doc = _read_text(Path(f"commands/{command}.md"))
         assert "--jev-model" not in doc, f"commands/{command}.md documents a flag its CLI lacks"

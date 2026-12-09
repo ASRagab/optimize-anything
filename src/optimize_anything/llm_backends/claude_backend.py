@@ -1,84 +1,36 @@
-"""Local, isolated Claude Code subscription completion adapter."""
-
 from __future__ import annotations
 
 import json
 import os
 import re
 import selectors
-import signal
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Callable, Mapping, Sequence, cast
-
-from jsonschema import Draft202012Validator, SchemaError, ValidationError  # type: ignore[import-untyped]
+from typing import Callable, Mapping, Sequence
 
 from .base import (
-    AuthenticationError,
-    BackendCapabilities,
-    BackendStatus,
-    BackendUnavailable,
-    CompletionRequest,
-    CompletionResult,
-    ConfigurationError,
-    InvalidResponse,
-    Timeout,
-    Usage,
-    thaw_json,
-    validate_capabilities,
+    AuthenticationError, BackendStatus, BackendUnavailable, CompletionRequest, CompletionResult,
+    ConfigurationError, InvalidResponse, Timeout, Usage, _result, _started, validate_capabilities,
 )
-from .schema import reject_external_refs
+from .schema import (
+    MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, SUBSCRIPTION_CAPABILITIES, subscription_model,
+    subscription_output, subscription_prompt, subscription_schema,
+)
 
-_MIN_VERSION = (2, 1, 278)
-_MAX_OUTPUT_BYTES = 1_048_576
-_MAX_PROMPT_BYTES = 9_000_000
-_TRANSPORT_SCHEMA = json.dumps(
-    {
-        "type": "object",
-        "properties": {"payload": {"type": "string"}},
-        "required": ["payload"],
-        "additionalProperties": False,
-    },
-    separators=(",", ":"),
-)
-_REQUIRED_FLAGS = (
-    "--safe-mode",
-    "--tools",
-    "--disable-slash-commands",
-    "--strict-mcp-config",
-    "--mcp-config",
-    "--no-session-persistence",
-    "--output-format",
-    "--json-schema",
-    "--permission-prompts",
-)
-_BLOCKED_ENV_NAMES = {
-    "CLAUDECODE",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_API_KEY_HELPER",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_ANTHROPIC_API",
-    "API_KEY_HELPER",
-}
-_BLOCKED_ENV_PREFIXES = (
-    "ANTHROPIC_",
-    "CLAUDE_CODE_",
-    "AWS_",
-    "GOOGLE_",
-    "CLOUDSDK_",
-    "GCP_",
-    "VERTEX_",
-    "BEDROCK_",
-    "AZURE_",
-    "FOUNDRY_",
-)
+_AUTH_FAILURE = 'Sign in to Claude Code with a Claude subscription'
+_OUTPUT_SCHEMA = dict(type='object', properties=dict(payload=dict(type='string')),
+                      required=['payload'], additionalProperties=False)
+_HELP_FLAGS = ('--tools', '--disable-slash-commands', '--strict-mcp-config', '--mcp-config',
+               '--no-session-persistence', '--output-format', '--json-schema', '--permission-prompts')
+_AUTH_ENV_NAMES = {'CLAUDECODE', 'API_KEY_HELPER'}
+_AUTH_ENV_PREFIXES = ('ANTHROPIC_', 'CLAUDE_CODE_', 'AWS_', 'GOOGLE_', 'CLOUDSDK_', 'GCP_',
+                      'VERTEX_', 'BEDROCK_', 'AZURE_', 'FOUNDRY_')
 
 
 @dataclass(frozen=True)
@@ -88,239 +40,192 @@ class _ProcessOutput:
     stderr: bytes
 
 
-def _subscription_env(source: Mapping[str, str]) -> dict[str, str]:
-    """Retain saved-login discovery while removing paid-auth overrides."""
-    return {
-        key: value
-        for key, value in source.items()
-        if key.upper() not in _BLOCKED_ENV_NAMES
-        and not key.upper().startswith(_BLOCKED_ENV_PREFIXES)
-    }
+def _terminate(process):
+    def send(sig, fallback):
+        try:
+            os.killpg(process.pid, sig)
+        except (AttributeError, ProcessLookupError):
+            if process.poll() is None:
+                fallback()
 
-
-def _terminate(process: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except (AttributeError, ProcessLookupError):
-        if process.poll() is None:
-            process.terminate()
-    try:
-        if process.poll() is None:
-            process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (AttributeError, ProcessLookupError):
-        if process.poll() is None:
-            process.kill()
+    send(signal.SIGTERM, process.terminate)
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=2)
+    send(getattr(signal, 'SIGKILL', signal.SIGTERM), process.kill)
     if process.poll() is None:
         process.wait(timeout=2)
+
+
+def _remaining(deadline):
+    interval = deadline - time.monotonic()
+    if interval <= 0:
+        raise Timeout('Claude completion timed out')
+    return interval
 
 
 def _run_bounded(
     argv: Sequence[str], *, stdin: bytes, env: Mapping[str, str], cwd: str,
     timeout: float, max_output: int,
 ) -> _ProcessOutput:
-    """Drain pipes incrementally and stop the child before buffers exceed the cap."""
-    process = subprocess.Popen(
-        argv, cwd=cwd, env=dict(env), stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-    )
-    assert process.stdin and process.stdout and process.stderr
-    selector = selectors.DefaultSelector()
-    buffers = {process.stdout: bytearray(), process.stderr: bytearray()}
-    deadline = time.monotonic() + timeout
-    written = 0
-    try:
-        for stream in (process.stdin, process.stdout, process.stderr):
-            os.set_blocking(stream.fileno(), False)
-        selector.register(process.stdout, selectors.EVENT_READ)
-        selector.register(process.stderr, selectors.EVENT_READ)
-        if stdin:
-            selector.register(process.stdin, selectors.EVENT_WRITE)
-        else:
-            process.stdin.close()
-        while selector.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise Timeout("Claude completion timed out")
-            for key, _ in selector.select(min(remaining, 0.25)):
-                stream = cast(BinaryIO, key.fileobj)
-                if stream is process.stdin:
-                    try:
-                        written += os.write(stream.fileno(), stdin[written:written + 65536])
-                    except BrokenPipeError:
-                        written = len(stdin)
-                    if written >= len(stdin):
-                        selector.unregister(stream)
-                        stream.close()
-                else:
-                    chunk = os.read(stream.fileno(), 65536)
-                    if not chunk:
-                        selector.unregister(stream)
-                        stream.close()
-                        continue
-                    buffers[stream].extend(chunk)
-                    if sum(map(len, buffers.values())) > max_output:
-                        raise InvalidResponse("Claude output exceeded the configured limit")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise Timeout("Claude completion timed out")
+    pipe = subprocess.PIPE
+    with subprocess.Popen(argv, stdin=pipe, stdout=pipe, stderr=pipe,
+                          cwd=cwd, env=env, start_new_session=True) as process:
+        deadline = time.monotonic() + timeout
+        assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+        streams = {stream.fileno(): stream for stream in (process.stdin, process.stdout, process.stderr)}
+        stdout_fd, stderr_fd = process.stdout.fileno(), process.stderr.fileno()
+        output = {stdout_fd: bytearray(), stderr_fd: bytearray()}
+        pending = memoryview(stdin)
+        size = 0
         try:
-            returncode = process.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            raise Timeout("Claude completion timed out") from None
-        return _ProcessOutput(returncode, bytes(buffers[process.stdout]), bytes(buffers[process.stderr]))
-    finally:
-        selector.close()
-        _terminate(process)
+            with selectors.DefaultSelector() as poller:
+                for fd in output:
+                    os.set_blocking(fd, False)
+                    poller.register(fd, selectors.EVENT_READ)
+                if pending:
+                    os.set_blocking(process.stdin.fileno(), False)
+                    poller.register(process.stdin, selectors.EVENT_WRITE)
+                else:
+                    process.stdin.close()
+                while poller.get_map():
+                    for key, mode in poller.select(min(_remaining(deadline), 0.25)):
+                        if mode == selectors.EVENT_WRITE:
+                            try:
+                                pending = pending[os.write(key.fd, pending[:65536]):]
+                            except BrokenPipeError:
+                                pending = pending[:0]
+                            except BlockingIOError:
+                                continue
+                            keep_open = bool(pending)
+                        else:
+                            try:
+                                data = os.read(key.fd, 65536)
+                            except BlockingIOError:
+                                continue
+                            size += len(data)
+                            if size > max_output:
+                                raise InvalidResponse('Claude output exceeded the configured limit')
+                            output[key.fd].extend(data)
+                            keep_open = bool(data)
+                        if not keep_open:
+                            poller.unregister(key.fd)
+                            streams[key.fd].close()
+            try:
+                code = process.wait(timeout=_remaining(deadline))
+            except subprocess.TimeoutExpired:
+                raise Timeout('Claude completion timed out') from None
+            return _ProcessOutput(code, bytes(output[stdout_fd]), bytes(output[stderr_fd]))
+        finally:
+            _terminate(process)
+
+
+def _safe_environment(environ):
+    result = {}
+    for name, value in environ.items():
+        upper_name = name.upper()
+        if upper_name not in _AUTH_ENV_NAMES and not upper_name.startswith(_AUTH_ENV_PREFIXES):
+            result[name] = value
+    return result
+
+
+def _read_response(raw, message, error_type):
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise error_type(message) from None
 
 
 class ClaudeCliBackend:
-    """Runs one no-tools Claude print request using the user's saved login."""
-
-    capabilities = BackendCapabilities(
-        structured_output=True, model_override=True, sampling=False,
-        cancellation=True, usage_reporting=True,
-    )
+    capabilities = SUBSCRIPTION_CAPABILITIES
 
     def __init__(
-        self, *, executable: str = "claude", model: str | None = None,
-        runner: Callable[..., _ProcessOutput] = _run_bounded,
-        environ: Mapping[str, str] | None = None,
+        self, *, executable: str = 'claude', model: str | None = None,
+        runner: Callable[..., _ProcessOutput] = _run_bounded, environ: Mapping[str, str] | None = None,
     ) -> None:
-        self.executable = executable
-        self.model = model
-        self._runner = runner
-        self._environ = environ
+        self.executable, self.model = executable, model
+        self._runner, self._environ = runner, environ
 
-    def _env(self) -> dict[str, str]:
-        return _subscription_env(os.environ if self._environ is None else self._environ)
-
-    def _run(self, argv: Sequence[str], *, stdin: bytes = b"", cwd: str, timeout: float,
-             max_output: int = 65536) -> _ProcessOutput:
+    def _run(self, args, *, cwd, stdin=b'', timeout=10, max_output=65536):
+        environ = os.environ if self._environ is None else self._environ
         try:
-            return self._runner(
-                argv, stdin=stdin, env=self._env(), cwd=cwd,
-                timeout=timeout, max_output=max_output,
-            )
-        except (Timeout, InvalidResponse):
-            raise
+            return self._runner(args, cwd=cwd, stdin=stdin, env=_safe_environment(environ),
+                                timeout=timeout, max_output=max_output)
         except (OSError, subprocess.SubprocessError):
-            raise BackendUnavailable("Claude Code could not be started") from None
+            raise BackendUnavailable('Claude Code could not be started') from None
 
     def preflight(self) -> BackendStatus:
-        executable = shutil.which(self.executable) if os.sep not in self.executable else self.executable
-        if not executable or not Path(executable).is_file():
-            raise BackendUnavailable("Install Claude Code and sign in with `claude auth login`")
-        with tempfile.TemporaryDirectory(prefix="optimize-claude-preflight-") as workspace:
-            version = self._run([executable, "--version"], cwd=workspace, timeout=10)
-            match = re.search(rb"(\d+)\.(\d+)\.(\d+)", version.stdout)
-            if version.returncode or not match or tuple(map(int, match.groups())) < _MIN_VERSION:
-                raise BackendUnavailable("Claude Code 2.1.278 or newer is required")
-            help_output = self._run([executable, "--help"], cwd=workspace, timeout=10)
-            help_text = help_output.stdout.decode("utf-8", "replace")
-            # --safe-mode is documented but hidden from some --help versions.
-            required = tuple(flag for flag in _REQUIRED_FLAGS if flag != "--safe-mode")
-            if help_output.returncode or any(flag not in help_text for flag in required):
-                raise BackendUnavailable("Claude Code lacks required isolation flags")
-            auth = self._run([executable, "auth", "status"], cwd=workspace, timeout=10)
-        if auth.returncode:
-            raise AuthenticationError("Sign in to Claude Code with a Claude subscription")
-        try:
-            status = json.loads(auth.stdout)
-        except (ValueError, UnicodeDecodeError):
-            raise BackendUnavailable("Claude auth status was not valid JSON") from None
-        if not isinstance(status, dict) or not status.get("loggedIn"):
-            raise AuthenticationError("Sign in to Claude Code with a Claude subscription")
-        if status.get("authMethod") != "claude.ai" or status.get("apiProvider") != "firstParty":
-            raise AuthenticationError("Claude Code is not using a Claude subscription")
-        return BackendStatus(True, "claude", "subscription", "claude_subscription")
+        executable = self.executable if os.sep in self.executable else shutil.which(self.executable)
+        if executable is None or not Path(executable).is_file():
+            raise BackendUnavailable('Install Claude Code and sign in with `claude auth login`')
+        with tempfile.TemporaryDirectory(prefix='optimize-claude-preflight-') as directory:
+            version = self._run([executable, '--version'], cwd=directory)
+            numeric = re.search(rb'(\d+)\.(\d+)\.(\d+)', version.stdout)
+            if not numeric or version.returncode or tuple(int(part) for part in numeric.groups()) < (2, 1, 278):
+                raise BackendUnavailable('Claude Code 2.1.278 or newer is required')
+            help_info = self._run([executable, '--help'], cwd=directory)
+            text = help_info.stdout.decode(errors='replace')
+            if help_info.returncode or not all(flag in text for flag in _HELP_FLAGS):
+                raise BackendUnavailable('Claude Code lacks required isolation flags')
+            login = self._run([executable, 'auth', 'status'], cwd=directory)
+        if login.returncode != 0:
+            raise AuthenticationError(_AUTH_FAILURE)
+        account = _read_response(login.stdout, 'Claude auth status was not valid JSON', BackendUnavailable)
+        if not (isinstance(account, dict) and account.get('loggedIn')):
+            raise AuthenticationError(_AUTH_FAILURE)
+        if (account.get('authMethod'), account.get('apiProvider')) != ('claude.ai', 'firstParty'):
+            raise AuthenticationError('Claude Code is not using a Claude subscription')
+        return BackendStatus(ready=True, backend='claude', auth_class='subscription', auth_source='claude_subscription')
+
+    def _invoke(self, prompt, model, schema, timeout):
+        with tempfile.TemporaryDirectory(prefix='optimize-claude-') as directory:
+            config = Path(directory, 'mcp.json')
+            descriptor = os.open(config, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(b'{"mcpServers":{}}')
+            args = [self.executable, '-p', '--safe-mode', '--tools', '', '--disable-slash-commands',
+                    '--strict-mcp-config', '--mcp-config', str(config), '--no-session-persistence',
+                    '--permission-mode', 'dontAsk', '--permission-prompts', 'none', '--no-chrome',
+                    '--output-format', 'json']
+            if model:
+                args += ['--model', model]
+            if schema is not None:
+                args += ['--json-schema', json.dumps(_OUTPUT_SCHEMA, separators=(',', ':'))]
+            return self._run(args, cwd=directory, stdin=prompt, timeout=timeout or 120, max_output=MAX_OUTPUT_BYTES)
 
     def complete(self, request: CompletionRequest) -> CompletionResult:
         validate_capabilities(request, self.capabilities)
-        if request.sampling is not None:
-            raise ConfigurationError("Claude subscription does not support sampling controls")
-        model = request.model or self.model
-        if model is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", model):
-            raise ConfigurationError("invalid Claude model name")
-        schema = thaw_json(request.output_schema) if request.output_schema is not None else None
+        model = subscription_model('Claude', request.model or self.model)
+        schema = subscription_schema(request.output_schema)
+        prompt = subscription_prompt(request)
         if schema is not None:
-            reject_external_refs(schema)
-            try:
-                Draft202012Validator.check_schema(schema)
-            except SchemaError:
-                raise ConfigurationError("invalid output schema") from None
-        prompt = request.prompt
-        if request.system_prompt:
-            prompt = f"System instruction:\n{request.system_prompt}\n\nTask:\n{prompt}"
-        if schema is not None:
-            prompt += "\n\nReturn a JSON value matching this schema inside the payload string:\n"
-            prompt += json.dumps(schema, ensure_ascii=False)
-        prompt_bytes = prompt.encode("utf-8")
-        if len(prompt_bytes) > _MAX_PROMPT_BYTES:
-            raise ConfigurationError("Claude input exceeds the supported size")
+            serialized = json.dumps(schema, ensure_ascii=False)
+            prompt = f'{prompt}\n\nReturn a JSON value matching this schema inside the payload string:\n{serialized}'
+        raw_prompt = prompt.encode('utf-8')
+        if len(raw_prompt) > MAX_PROMPT_BYTES:
+            raise ConfigurationError('Claude input exceeds the supported size')
         self.preflight()
-        started = datetime.now(timezone.utc)
-        begin = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix="optimize-claude-") as workspace:
-            mcp_path = Path(workspace, "mcp.json")
-            fd = os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as file:
-                file.write('{"mcpServers":{}}')
-            argv = [
-                self.executable, "-p", "--safe-mode", "--tools", "",
-                "--disable-slash-commands",
-                "--strict-mcp-config", "--mcp-config", str(mcp_path),
-                "--no-session-persistence", "--permission-mode", "dontAsk",
-                "--permission-prompts", "none", "--no-chrome",
-                "--output-format", "json",
-            ]
-            if model:
-                argv.extend(["--model", model])
-            if schema is not None:
-                argv.extend(["--json-schema", _TRANSPORT_SCHEMA])
-            output = self._run(
-                argv, stdin=prompt_bytes, cwd=workspace,
-                timeout=request.timeout_seconds or 120, max_output=_MAX_OUTPUT_BYTES,
-            )
-        if output.returncode:
-            raise BackendUnavailable("Claude completion failed")
-        try:
-            response = json.loads(output.stdout)
-        except (UnicodeDecodeError, ValueError):
-            raise InvalidResponse("Claude returned malformed JSON") from None
-        if not isinstance(response, dict) or response.get("is_error"):
-            raise InvalidResponse("Claude returned an invalid completion")
+        timing = _started()
+        output = self._invoke(raw_prompt, model, schema, request.timeout_seconds)
+        if output.returncode != 0:
+            raise BackendUnavailable('Claude completion failed')
+        response = _read_response(output.stdout, 'Claude returned malformed JSON', InvalidResponse)
+        if not isinstance(response, dict) or response.get('is_error'):
+            raise InvalidResponse('Claude returned an invalid completion')
         structured = None
-        if schema is not None:
-            envelope = response.get("structured_output")
-            if not isinstance(envelope, dict) or not isinstance(envelope.get("payload"), str):
-                raise InvalidResponse("Claude omitted structured output")
-            try:
-                structured = json.loads(envelope["payload"])
-                Draft202012Validator(schema).validate(structured)
-            except (ValueError, ValidationError, SchemaError):
-                raise InvalidResponse("Claude output did not match the requested schema") from None
-            text = json.dumps(structured, ensure_ascii=False)
+        if schema is None:
+            text = response.get('result')
+            if not isinstance(text, str) or not text:
+                raise InvalidResponse('Claude omitted completion text')
         else:
-            raw_text = response.get("result")
-            if not isinstance(raw_text, str) or not raw_text:
-                raise InvalidResponse("Claude omitted completion text")
-            text = raw_text
-        usage_data = response.get("usage") or {}
-        usage = Usage(
-            input_tokens=usage_data.get("input_tokens"),
-            output_tokens=usage_data.get("output_tokens"),
-        ) if isinstance(usage_data, dict) else None
-        return CompletionResult(
-            text=text, structured=structured, requested_backend="claude",
-            actual_backend="claude", requested_model=model,
-            actual_model=response.get("model") or model,
-            auth_class="subscription", auth_source="claude_subscription",
-            usage=usage, role=request.role, started_at=started.isoformat(),
-            duration_seconds=time.monotonic() - begin,
-            prompt_contract_version=request.prompt_contract_version,
-            schema_contract_version=request.schema_contract_version,
-        )
+            wrapper = response.get('structured_output')
+            payload = wrapper.get('payload') if isinstance(wrapper, dict) else None
+            if not isinstance(payload, str):
+                raise InvalidResponse('Claude omitted structured output')
+            structured = subscription_output('Claude', payload, schema)
+            text = json.dumps(structured, ensure_ascii=False)
+        usage_data = response.get('usage') or {}
+        usage = None
+        if isinstance(usage_data, dict):
+            usage = Usage(usage_data.get('input_tokens'), usage_data.get('output_tokens'))
+        return _result(request, 'claude', model, text, timing=timing, auth_source='claude_subscription',
+                       actual_model=response.get('model') or model, structured=structured, usage=usage)

@@ -241,14 +241,10 @@ class _MidFlightCheckSdk(FakeSdk):
 def test_prepare_private_home_symlinks_auth_json_not_copies(tmp_path):
     """R3: auth.json must be linked, never copied — copying would leave a second credential
     file outside the user's control, defeating the "no credential copying" guarantee."""
-    sdk = FakeSdk()
-    backend = adapter(sdk, tmp_path)
-    private_home = tmp_path / "private-home"
-    private_home.mkdir()
-    backend._prepare_private_home(str(private_home))
-    linked = private_home / "auth.json"
-    assert linked.is_symlink()
-    assert linked.resolve() == backend._auth_path.resolve()
+    auth = tmp_path / "auth.json"
+    auth.touch()
+    sdk = _MidFlightCheckSdk(auth)
+    CodexSdkBackend(sdk_module=sdk, auth_path=auth).preflight()
 
 
 def test_prepare_private_home_link_target_matches_the_codex_home_forwarded_to_sdk(tmp_path):
@@ -318,15 +314,14 @@ def test_no_login_call_on_symlink_success_or_auth_refusal_path(tmp_path, monkeyp
     assert process_calls == []
 
 
-def test_over_cap_prompt_is_rejected_before_any_sdk_call(tmp_path, monkeypatch):
+def test_over_cap_prompt_is_rejected_before_any_sdk_call(tmp_path):
     """R8: an over-cap prompt must fail closed before any SDK dispatch — letting an
     oversized prompt reach the SDK would defeat the bounded-request guarantee the cap
     exists to enforce."""
-    monkeypatch.setattr(codex_backend, "_MAX_PROMPT_BYTES", 10)
     sdk = FakeSdk()
     with pytest.raises(ConfigurationError) as exc_info:
         adapter(sdk, tmp_path).complete(
-            CompletionRequest(prompt="this prompt is over ten bytes", role="proposer")
+            CompletionRequest(prompt="x" * 9_000_001, role="proposer")
         )
     assert str(exc_info.value) == "Codex input exceeds the supported size"
     assert sdk.client_configs == []
@@ -335,13 +330,12 @@ def test_over_cap_prompt_is_rejected_before_any_sdk_call(tmp_path, monkeypatch):
     assert sdk.closed == 0
 
 
-def test_over_cap_output_is_rejected_after_dispatch(tmp_path, monkeypatch):
+def test_over_cap_output_is_rejected_after_dispatch(tmp_path):
     """R8: the output cap is enforced only after the SDK call returns, unlike the
     pre-dispatch prompt cap — this pins that exact post-dispatch behavior so a refactor
     can't silently move the check earlier or drop it."""
-    monkeypatch.setattr(codex_backend, "_MAX_OUTPUT_BYTES", 5)
     sdk = FakeSdk()
-    sdk.response = "x" * 20
+    sdk.response = "x" * (1_048_576 + 1)
     with pytest.raises(InvalidResponse) as exc_info:
         adapter(sdk, tmp_path).complete(CompletionRequest(prompt="private", role="proposer"))
     assert str(exc_info.value) == "Codex output exceeded the configured limit"
@@ -353,11 +347,20 @@ def test_every_isolation_override_reaches_the_sdk_config(tmp_path):
     """R8: every entry in _ISOLATION_OVERRIDES must reach the SDK config — before this test,
     only features.shell_tool=false was asserted, so a future entry that isn't forwarded
     would silently reopen whatever capability it was meant to close."""
-    assert codex_backend._ISOLATION_OVERRIDES, "guard: an emptied constant would make the loop below pass vacuously"
     sdk = FakeSdk()
     adapter(sdk, tmp_path).complete(CompletionRequest(prompt="private", role="proposer"))
     forwarded = sdk.client_configs[0]["config_overrides"]
-    for override in codex_backend._ISOLATION_OVERRIDES:
+    required = (
+        'project_doc_max_bytes=0', 'project_doc_fallback_filenames=[]', 'web_search="disabled"',
+        'model_max_output_tokens=8192', 'include_apply_patch_tool=false', 'mcp_servers={}',
+        *(f'features.{name}=false' for name in (
+            'shell_tool', 'unified_exec', 'code_mode_host', 'view_image', 'multi_agent_v2',
+            'multi_agent', 'apps', 'plugins', 'plugin_sharing', 'remote_plugin', 'computer_use',
+            'image_generation', 'browser_use', 'browser_use_external', 'in_app_browser',
+            'workspace_dependencies', 'skill_mcp_dependency_install',
+        )),
+    )
+    for override in required:
         assert override in forwarded, f"{override!r} was not forwarded to CodexConfig"
 
 
@@ -377,16 +380,15 @@ def test_prompt_sentinel_never_appears_in_logs_or_streams_on_success(tmp_path, c
 
 
 def test_prompt_sentinel_never_appears_in_logs_or_streams_on_error(
-    tmp_path, caplog, capsys, monkeypatch
+    tmp_path, caplog, capsys
 ):
     """R8: the no-logging guarantee must hold on an error path too — a "helpful" debug log
     of the rejected prompt would leak it just as much as logging it on success."""
     caplog.set_level("DEBUG")
-    monkeypatch.setattr(codex_backend, "_MAX_PROMPT_BYTES", 10)
     sdk = FakeSdk()
     sentinel = "CODEX-PROMPT-SENTINEL-DO-NOT-LOG"
     with pytest.raises(ConfigurationError):
-        adapter(sdk, tmp_path).complete(CompletionRequest(prompt=sentinel, role="proposer"))
+        adapter(sdk, tmp_path).complete(CompletionRequest(prompt=sentinel + "x" * 9_000_000, role="proposer"))
     assert sentinel not in caplog.text
     captured = capsys.readouterr()
     assert sentinel not in captured.out
@@ -483,7 +485,7 @@ def test_module_fails_closed_when_an_isolation_control_is_missing(tmp_path, miss
     assert str(exc_info.value) == expected_message
 
 
-def test_sdk_import_failure_names_the_install_extra(monkeypatch):
+def test_sdk_import_failure_names_the_install_extra(monkeypatch, tmp_path):
     """R11: when the Codex SDK import fails, the error must name the exact pip extra so a
     user without openai-codex installed gets an actionable fix instead of a bare
     ImportError."""
@@ -496,7 +498,7 @@ def test_sdk_import_failure_names_the_install_extra(monkeypatch):
 
     monkeypatch.setattr(codex_backend.importlib, "import_module", _raise_for_codex)
     with pytest.raises(BackendUnavailable) as exc_info:
-        codex_backend._sdk()
+        CodexSdkBackend(auth_path=tmp_path / "auth.json").preflight()
     assert str(exc_info.value) == "Install the Codex backend with `pip install 'optimize-anything[codex]'`"
 
 

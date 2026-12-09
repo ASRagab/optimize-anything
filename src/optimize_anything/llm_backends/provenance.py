@@ -1,75 +1,53 @@
-"""Content-free completion provenance and cache identity primitives."""
-
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import Counter
+from hashlib import sha256
 from typing import Any, Iterable, Mapping
 
 from .base import CompletionRequest, CompletionResult
 
+_ATTRIBUTION = ('role', 'requested_backend', 'actual_backend', 'requested_model', 'actual_model',
+                'auth_class', 'auth_source', 'started_at', 'duration_seconds', 'retry_count',
+                'prompt_contract_version', 'schema_contract_version')
+_COUNTS = ('actual_backend', 'actual_model', 'auth_class', 'role')
+_TOKENS = ('input_tokens', 'output_tokens', 'total_tokens')
+EVENT_KEYS = (*_ATTRIBUTION, *_TOKENS, 'call_id', 'fallback_source', 'fallback_reason')
+
 
 def completion_event(result: CompletionResult, *, call_id: str | None = None) -> dict[str, Any]:
-    """Select the safe, stable fields allowed in the run event stream."""
-    event: dict[str, Any] = {
-        "role": result.role,
-        "requested_backend": result.requested_backend,
-        "actual_backend": result.actual_backend,
-        "requested_model": result.requested_model,
-        "actual_model": result.actual_model,
-        "auth_class": result.auth_class,
-        "auth_source": result.auth_source,
-        "started_at": result.started_at,
-        "duration_seconds": result.duration_seconds,
-        "retry_count": result.retry_count,
-        "prompt_contract_version": result.prompt_contract_version,
-        "schema_contract_version": result.schema_contract_version,
-    }
-    event["call_id"] = call_id or result.call_id
-    if result.usage:
-        event.update({
-            "input_tokens": result.usage.input_tokens,
-            "output_tokens": result.usage.output_tokens,
-            "total_tokens": result.usage.total_tokens,
-        })
-    if result.fallback:
-        event["fallback_source"] = result.fallback.source_backend
-        event["fallback_reason"] = result.fallback.reason
-    return {key: value for key, value in event.items() if value is not None}
+    fields = {name: getattr(result, name) for name in _ATTRIBUTION}
+    fields['call_id'] = call_id or result.call_id
+    if result.usage is not None:
+        fields.update((name, getattr(result.usage, name)) for name in _TOKENS)
+    if result.fallback is not None:
+        fields.update(fallback_source=result.fallback.source_backend, fallback_reason=result.fallback.reason)
+    return dict((name, value) for name, value in fields.items() if value is not None)
 
 
 def aggregate_provenance(events: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Aggregate only provider metadata, with no prompts or account identifiers."""
-    rows = list(events)
-    dimensions = ("actual_backend", "actual_model", "auth_class", "role")
-    counts = {dimension: dict(Counter(str(row.get(dimension, "unknown")) for row in rows))
-              for dimension in dimensions}
-    usage = {
-        name: sum(value for row in rows if isinstance((value := row.get(name)), int))
-        for name in ("input_tokens", "output_tokens", "total_tokens")
-    }
-    return {
-        "call_count": len(rows),
-        "counts": counts,
-        "usage": usage,
-        "fallback_causes": dict(Counter(str(row["fallback_reason"]) for row in rows
-                                        if "fallback_reason" in row)),
-        "mixed_backend": len({row.get("actual_backend") for row in rows}) > 1,
-    }
+    counts: dict[str, Counter[str]] = {field: Counter() for field in _COUNTS}
+    tokens = dict.fromkeys(_TOKENS, 0)
+    causes: Counter[str] = Counter()
+    routes = set()
+    size = 0
+    for event in events:
+        size += 1
+        routes.add(event.get('actual_backend'))
+        for field in counts:
+            counts[field][str(event.get(field, 'unknown'))] += 1
+        for field in tokens:
+            value = event.get(field)
+            if isinstance(value, int):
+                tokens[field] += value
+        if 'fallback_reason' in event:
+            causes[str(event['fallback_reason'])] += 1
+    return dict(call_count=size, counts={k: dict(v) for k, v in counts.items()}, usage=tokens,
+                fallback_causes=dict(causes), mixed_backend=len(routes) > 1)
 
 
-def cache_fingerprint(
-    request: CompletionRequest, result: CompletionResult, *, input_identity: str,
-) -> str:
-    """Hash cache identity under the actual billing/backend route."""
-    identity = {
-        "actual_backend": result.actual_backend,
-        "actual_model": result.actual_model or "provider-default",
-        "auth_class": result.auth_class,
-        "role": request.role,
-        "prompt_contract_version": request.prompt_contract_version,
-        "schema_contract_version": request.schema_contract_version,
-        "input_identity": input_identity,
-    }
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+def cache_fingerprint(request: CompletionRequest, result: CompletionResult, *, input_identity: str) -> str:
+    key = {name: getattr(request, name) for name in ('role', 'prompt_contract_version', 'schema_contract_version')}
+    key.update(input_identity=input_identity, actual_backend=result.actual_backend,
+               auth_class=result.auth_class, actual_model=result.actual_model or 'provider-default')
+    return sha256(json.dumps(key, separators=(',', ':'), sort_keys=True).encode('utf-8')).hexdigest()

@@ -44,7 +44,7 @@ def test_generated_python_evaluator_reports_missing_key_offline(
         capture_output=True,
         text=True,
         check=True,
-        env={},
+        env={"PYTHON_DOTENV_DISABLED": "1"},
     )
 
     result = json.loads(proc.stdout)
@@ -75,6 +75,7 @@ def test_generated_judge_validates_selected_provider_environment(
         "OPENROUTER_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
     monkeypatch.setenv(environment_key, "provider-key")
     script = generate_evaluator_script(
         seed="hello",
