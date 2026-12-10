@@ -44,6 +44,23 @@ def _terminate(process):
     def send(sig, fallback):
         try:
             os.killpg(process.pid, sig)
+        except PermissionError:
+            if sig != getattr(signal, 'SIGKILL', None):
+                raise
+            # macOS can report EPERM while an exited group is disappearing.
+            # Probe only: another destructive signal could target a reused group ID.
+            for _ in range(4):
+                time.sleep(0.01)
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    if process.poll() is None:
+                        fallback()
+                    return
+                except PermissionError:
+                    continue
+                raise
+            raise
         except (AttributeError, ProcessLookupError):
             if process.poll() is None:
                 fallback()

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -159,6 +160,37 @@ def test_real_process_runner_bounds_output_and_terminates_on_timeout(tmp_path):
             [sys.executable, "-c", "import time; time.sleep(2)"], stdin=b"",
             env=os.environ, cwd=str(tmp_path), timeout=0.02, max_output=100,
         )
+
+
+@pytest.mark.parametrize("probe, succeeds", [("gone", True), ("live", False), ("denied", False)])
+def test_process_cleanup_only_accepts_confirmed_missing_group_after_kill_denied(
+    tmp_path, monkeypatch, probe, succeeds,
+):
+    calls = []
+
+    def killpg(pid, sig):
+        calls.append(sig)
+        if sig == signal.SIGTERM:
+            raise ProcessLookupError()
+        if sig == signal.SIGKILL:
+            raise PermissionError("signal denied")
+        if probe == "gone":
+            raise ProcessLookupError()
+        if probe == "denied":
+            raise PermissionError("probe denied")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    def run():
+        return _run_bounded([sys.executable, "-c", "print('ok')"], stdin=b"",
+                            env=os.environ, cwd=str(tmp_path), timeout=2, max_output=100)
+
+    if succeeds:
+        assert run().stdout == b"ok\n"
+    else:
+        with pytest.raises(PermissionError, match="signal denied"):
+            run()
+    assert calls[:2] == [signal.SIGTERM, signal.SIGKILL]
+    assert calls[2:] == [0] * (4 if probe == "denied" else 1)
 
 
 class OldVersionRunner(FakeRunner):
