@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.9.0 - 2026-12-10
+
+### Runtime and subscription backends
+- Simplified the optimization runtime and refreshed the user, agent, and evaluator protocol guides
+- Select the authenticated Codex account's catalog default when no model is specified, and report unavailable models without exposing provider error text
+- Confirm that the Claude process group has disappeared after an `EPERM` cleanup error without repeating a destructive group signal
+
+### Verification limits
+- Live provider, paid fallback, and subscription checks cover the tested paths. They do not establish complete semantic equivalence for the runtime rewrite
+- The first observed Claude seedless failure did not retain its error output. A later cleanup failure was reproduced and fixed, but the original cause remains unverified
+
 ## v0.8.0 - 2026-11-11
 
 ### Fixes
